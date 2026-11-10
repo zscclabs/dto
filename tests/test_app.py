@@ -64,7 +64,7 @@ def test_app_period_navigation_and_switches():
             await settle()
             assert app.summary.include_aws_internal and app.summary.transit_gb > 0
             assert app.query_one("#kpi-transit").display
-            assert "Egress" in str(app.query_one("#kpi-egress").render())
+            assert "Internet egress" in str(app.query_one("#kpi-egress").render())
 
             # Hiding traffic within AWS drops the now-impossible Inter-AZ filter value.
             app.query_one("#aws-internal").value = False

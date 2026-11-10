@@ -6,6 +6,15 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- Internet totals no longer infer boundary traffic from arbitrary In/Out byte substrings. Exclude S3 internal/processing meters, CloudFront origin-forwarding and internet acceleration meters whose unique boundary volume cannot be established.
+- Classify single-prefix inter-region peering, accelerated inter-region tier variants, AZ transfer variants and regional traffic from CloudFront explicitly, keeping them out of default internet totals.
+- Internet tiles, comparisons and sparklines remain independent of internal/NAT switches. Preserve previous-period usage even when the current period has no supported meters.
+
+### Changed
+- Show classification coverage limits and discovered excluded-candidate counts, with names in the transfer panel tooltip. Label combined table totals as metered usage rather than unique bytes.
+- Add a From CloudFront transit type/export column; retain legacy Other In/Out columns as zero-valued compatibility fields. The corrected classifier differs from the original DTO Explorer port and requires a corresponding upstream port.
+
 ## [0.2.0] - 2026-10-29
 
 Ported from [DTO Explorer](https://github.com/zscclabs/dto-explorer) v0.3.0 and its CSV data source.

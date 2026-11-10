@@ -337,6 +337,7 @@ def _mock_lines() -> list[_Line]:
                 (f"{prefix}-{_MOCK_REGIONS[_MOCK_PEER[region]]}-AWS-Out-Bytes", "interregion", "AWS Data Transfer", 300),
                 (f"{_MOCK_REGIONS[_MOCK_PEER[region]]}-{prefix}-AWS-In-Bytes", "in", "AWS Data Transfer", 220),
                 (f"{prefix}-CloudFront-Out-Bytes", "in", "EC2 - Other", 120),
+                (f"{prefix}-CloudFront-In-Bytes", "in", "EC2 - Other", 70),
                 (f"{prefix}-DataTransfer-In-Bytes", "in", "EC2 - Other", 500),
             ]
             for ut, kind, service, base in kinds:
@@ -716,6 +717,11 @@ class Summary:
     estimated: bool = False
     mock: bool = False
     source: str = "aws"  # aws, mock or csv
+    excluded_usage_types: list[str] = field(default_factory=list)
+    internet_egress_gb: float = 0.0
+    internet_ingress_gb: float = 0.0
+    prev_internet_egress_gb: float | None = None
+    prev_internet_ingress_gb: float | None = None
 
 
 @dataclass(frozen=True)
@@ -746,12 +752,15 @@ class Meta:
 INTERNET_OUT = "Internet Out"
 INTER_REGION_OUT = "Inter-Region Out"
 OTHER_OUT = "Other Out"
+# Legacy Other In/Out names remain as zero-valued export columns. Do not route
+# unknown meters here: their direction relative to the internet is unproven.
 INTERNET_IN = "Internet In"
 INTER_REGION_IN = "Inter-Region In"
 OTHER_IN = "Other In"
 INTER_AZ = "Inter-AZ"
 NAT_GATEWAY = "NAT Gateway"
 TO_CLOUDFRONT = "To CloudFront"
+FROM_CLOUDFRONT = "From CloudFront"
 
 OUT = "Out"
 IN = "In"
@@ -771,20 +780,23 @@ DIRECTION = {
     INTER_AZ: TRANSIT,
     NAT_GATEWAY: TRANSIT,
     TO_CLOUDFRONT: TRANSIT,
+    FROM_CLOUDFRONT: TRANSIT,
 }
 TRANSFER_TYPES = list(DIRECTION)
 # Traffic that stays on AWS's network. Hidden unless asked for, so the default view is traffic to and from the internet.
 # NAT Gateway has its own switch (counted_gb).
-AWS_INTERNAL_TYPES = [INTER_AZ, INTER_REGION_OUT, INTER_REGION_IN, TO_CLOUDFRONT]
+AWS_INTERNAL_TYPES = [INTER_AZ, INTER_REGION_OUT, INTER_REGION_IN, TO_CLOUDFRONT, FROM_CLOUDFRONT]
 
 # Usage types are "<region prefix>-<kind>", the prefix is omitted for some us-east-1 usage.
 _P = r"(?:[A-Z0-9]+-)?"
 _RULES: list[tuple[re.Pattern[str], str]] = [
     (re.compile(rf"^{_P}DataTransfer-Regional-Bytes$"), INTER_AZ),
+    (re.compile(rf"^{_P}DataTransfer-(?:xAZ|AZ)-(?:In|Out)-Bytes$"), INTER_AZ),
     (re.compile(rf"^{_P}NatGateway-Bytes$"), NAT_GATEWAY),
-    (re.compile(r"^[A-Z0-9]+-[A-Z0-9]+-AWS-Out-A?Bytes$"), INTER_REGION_OUT),
-    (re.compile(r"^[A-Z0-9]+-[A-Z0-9]+-AWS-In-A?Bytes$"), INTER_REGION_IN),
+    (re.compile(r"^[A-Z0-9]+-(?:[A-Z0-9]+-)?AWS-Out-(?:Bytes|ABytes(?:-T[12])?)$"), INTER_REGION_OUT),
+    (re.compile(r"^[A-Z0-9]+-(?:[A-Z0-9]+-)?AWS-In-(?:Bytes|ABytes(?:-T[12])?)$"), INTER_REGION_IN),
     (re.compile(rf"^{_P}CloudFront-Out-Bytes$"), TO_CLOUDFRONT),
+    (re.compile(rf"^{_P}CloudFront-In-Bytes$"), FROM_CLOUDFRONT),
     # Also matches CloudFront edge egress (e.g. "US-DataTransfer-Out-Bytes"), which is internet egress too.
     (re.compile(rf"^{_P}DataTransfer-Out-Bytes$"), INTERNET_OUT),
     (re.compile(rf"^{_P}DataTransfer-In-Bytes$"), INTERNET_IN),
@@ -849,14 +861,15 @@ class DtoQueryError(ValueError):
 
 
 def classify(usage_type: str) -> str | None:
-    """Map a usage type to a transfer type, or None when it is not data transfer."""
+    """Classify explicitly supported meters; None means excluded, not necessarily non-transfer.
+
+    Unknown byte meters, CloudFront origin forwarding (OBytes), and internet
+    acceleration surcharges cannot establish unique internet volume by name.
+    Never infer the internet boundary merely from an In/Out substring.
+    """
     for pattern, kind in _RULES:
-        if pattern.match(usage_type):
+        if pattern.fullmatch(usage_type):
             return kind
-    if any(s in usage_type for s in ("Out-Bytes", "Out-OBytes", "Out-ABytes")):
-        return OTHER_OUT
-    if any(s in usage_type for s in ("In-Bytes", "In-OBytes", "In-ABytes")):
-        return OTHER_IN
     return None
 
 
@@ -946,19 +959,20 @@ class DtoService:
         # OPTIONAL_DIMENSIONS the data has (None: all of them).
         self.dimensions = dimensions
 
-    def dto_usage_types(self, start: date, end: date) -> dict[str, str]:
-        """All outbound-transfer usage types with data in the window, mapped to transfer type."""
+    def discovered_usage_types(self, start: date, end: date) -> dict[str, str | None]:
+        """Retain excluded candidates so incomplete classification is visible, without extra calls."""
 
-        def load() -> dict[str, str]:
-            found: dict[str, str] = {}
+        def load() -> dict[str, str | None]:
+            found: dict[str, str | None] = {}
             for s in _SEARCH_STRINGS:
                 for v in self.ce.dimension_values("USAGE_TYPE", start, end, search=s):
-                    kind = classify(v["Value"])
-                    if kind:
-                        found[v["Value"]] = kind
+                    found[v["Value"]] = classify(v["Value"])
             return found
 
         return self.cache.get_or_set(("usage_types", start, end), load)
+
+    def dto_usage_types(self, start: date, end: date) -> dict[str, str]:
+        return {u: k for u, k in self.discovered_usage_types(start, end).items() if k is not None}
 
     def _account_names(self) -> dict[str, str]:
         return {o.value: o.label for o in self.meta().accounts}
@@ -1002,9 +1016,9 @@ class DtoService:
         if q.is_empty:
             return result
 
-        usage_types = self._filtered_usage_types(q.start, q.end, filters, include_aws_internal)
-        if not usage_types:
-            return result
+        discovered = self.discovered_usage_types(q.start, q.end)
+        usage_types = self._filtered_usage_types(q.start, q.end, filters, include_aws_internal, discovered)
+        result.excluded_usage_types = sorted(u for u, k in discovered.items() if k is None)
 
         ce_group = [{"Type": "DIMENSION", "Key": "USAGE_TYPE"}]
         if group_by in ("REGION", "LINKED_ACCOUNT", "SERVICE"):
@@ -1014,7 +1028,12 @@ class DtoService:
         elif group_by.startswith("COST_CATEGORY:"):
             ce_group.append({"Type": "COST_CATEGORY", "Key": group_by[14:]})
 
-        results, attrs = self.ce.cost_and_usage(q.start, q.end, q.granularity, ["UsageQuantity"], self._filter_expr(usage_types, filters), ce_group)
+        if usage_types:
+            results, attrs = self.ce.cost_and_usage(
+                q.start, q.end, q.granularity, ["UsageQuantity"], self._filter_expr(usage_types, filters), ce_group
+            )
+        else:
+            results, attrs = [], {}
 
         rows: dict[str, Row] = {}
         series: dict[str, dict[str, float]] = {}
@@ -1052,6 +1071,8 @@ class DtoService:
                 result.total_gb += gb
 
         result.egress_gb, result.ingress_gb, result.transit_gb = _by_direction(result.by_type)
+        result.internet_egress_gb = result.by_type[INTERNET_OUT]
+        result.internet_ingress_gb = result.by_type[INTERNET_IN]
         for row in rows.values():
             row.pct = row.gb / result.total_gb * 100 if result.total_gb else 0.0
         result.rows = sorted(rows.values(), key=lambda x: x.gb, reverse=True)
@@ -1061,6 +1082,8 @@ class DtoService:
         prev = self._previous_by_type(resolved.previous, filters, include_nat_volume, include_aws_internal)
         result.prev_total_gb = sum(prev.values())
         result.prev_egress_gb, result.prev_ingress_gb, result.prev_transit_gb = _by_direction(prev)
+        result.prev_internet_egress_gb = prev.get(INTERNET_OUT, 0.0)
+        result.prev_internet_ingress_gb = prev.get(INTERNET_IN, 0.0)
         return result
 
     def _previous_by_type(self, w: Window, filters: dict[str, list[str]], include_nat_volume: bool, include_aws_internal: bool) -> dict[str, float]:
@@ -1079,8 +1102,12 @@ class DtoService:
                     out[kind] += counted_gb(kind, float(g["Metrics"]["UsageQuantity"]["Amount"]), include_nat_volume)
         return out
 
-    def _filtered_usage_types(self, start: date, end: date, filters: dict[str, list[str]], include_aws_internal: bool) -> dict[str, str]:
-        usage_types = self.dto_usage_types(start, end)
+    def _filtered_usage_types(
+        self, start: date, end: date, filters: dict[str, list[str]], include_aws_internal: bool,
+        discovered: dict[str, str | None] | None = None,
+    ) -> dict[str, str]:
+        discovered = self.discovered_usage_types(start, end) if discovered is None else discovered
+        usage_types = {u: k for u, k in discovered.items() if k is not None}
         if not include_aws_internal:
             usage_types = {u: k for u, k in usage_types.items() if k not in AWS_INTERNAL_TYPES}
         if types := filters.get("TRANSFER_TYPE"):
@@ -1543,16 +1570,15 @@ class DtoApp(App):
         if self.state.period == "custom":
             self.query_one("#window-label", Static).update(f"Custom: {win}")
 
-        # Same tiles as the web UI: egress and ingress, transit only when something can be in it.
-        internet_only = not s.include_aws_internal
+        # Internet boundary KPIs stay independent of internal/processing meter switches.
         prev_txt = f"[dim]vs {prev.start} → {prev.last_day}[/]" if prev else "[dim]no data in range[/]"
 
         def tile(title: str, gb: float, prev_gb: float | None) -> str:
             delta = fmt_delta(gb, prev_gb) if prev_gb is not None else prev_txt
             return f"[dim]{title}[/]\n[b]{fmt_gb(gb)}[/]\n{delta}"
 
-        self.query_one("#kpi-egress", Static).update(tile("Internet egress" if internet_only else "Egress", s.egress_gb, s.prev_egress_gb))
-        self.query_one("#kpi-ingress", Static).update(tile("Internet ingress" if internet_only else "Ingress", s.ingress_gb, s.prev_ingress_gb))
+        self.query_one("#kpi-egress", Static).update(tile("Internet egress", s.internet_egress_gb, s.prev_internet_egress_gb))
+        self.query_one("#kpi-ingress", Static).update(tile("Internet ingress", s.internet_ingress_gb, s.prev_internet_ingress_gb))
         transit = self.query_one("#kpi-transit", Static)
         transit.display = s.include_aws_internal or s.include_nat_volume
         transit.update(tile("Transit inside AWS", s.transit_gb, s.prev_transit_gb))
@@ -1560,17 +1586,16 @@ class DtoApp(App):
         top_txt = f"[b]{top.label}[/]\n{fmt_gb(top.gb)} · {top.pct:.1f}% of total" if top else "–"
         self.query_one("#kpi-top", Static).update(f"[dim]Top {dim_label(s.group_by).lower()}[/]\n{top_txt}")
 
-        by_dir = [_by_direction(p.values) for p in s.volume_series]
-        outs = [d[0] for d in by_dir]
-        ins = [d[1] for d in by_dir]
+        outs = [p.values.get(INTERNET_OUT, 0.0) for p in s.volume_series]
+        ins = [p.values.get(INTERNET_IN, 0.0) for p in s.volume_series]
         step = "daily" if s.window.granularity == "DAILY" else "monthly"
         rng = f"{s.volume_series[0].date} → {s.volume_series[-1].date}" if s.volume_series else "no data"
-        self.query_one("#spark-out-label", Static).update(f"Egress, {step} [dim]{rng}  peak {fmt_gb(max(outs, default=0))}[/]")
+        self.query_one("#spark-out-label", Static).update(f"Internet egress, {step} [dim]{rng}  peak {fmt_gb(max(outs, default=0))}[/]")
         self.query_one("#spark-out", Sparkline).data = outs or [0]
-        self.query_one("#spark-in-label", Static).update(f"Ingress, {step} [dim]peak {fmt_gb(max(ins, default=0))}[/]")
+        self.query_one("#spark-in-label", Static).update(f"Internet ingress, {step} [dim]peak {fmt_gb(max(ins, default=0))}[/]")
         self.query_one("#spark-in", Sparkline).data = ins or [0]
 
-        lines = [f"[b]By transfer type[/] · {fmt_gb(s.total_gb)}   [dim]volume share[/]"]
+        lines = [f"[b]By transfer type[/] · {fmt_gb(s.total_gb)}   [dim]metered usage share (not unique bytes)[/]"]
         for t, gb in s.by_type.items():
             if not gb:
                 continue
@@ -1579,7 +1604,14 @@ class DtoApp(App):
             lines.append(f"{name:<24} [$accent]{bar(frac, 16)}[/] {frac * 100:5.1f}%  {fmt_gb(gb):>11}")
         if len(lines) == 1:
             lines.append("[dim]No data transfer in this window.[/]")
+        lines.append("[dim]Billing-derived volume; complete internet coverage is not guaranteed.[/]")
+        if s.excluded_usage_types:
+            lines.append(f"[yellow]{len(s.excluded_usage_types)} discovered usage types excluded (unsupported or ambiguous); see classification limits in README.[/]")
         self.query_one("#types", Static).update("\n".join(lines))
+        self.query_one("#types", Static).tooltip = (
+            "Excluded discovered candidates (before filters; CSV: all files):\n" + "\n".join(s.excluded_usage_types)
+            if s.excluded_usage_types else None
+        )
 
         self._render_table()
 
