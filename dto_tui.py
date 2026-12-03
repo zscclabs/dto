@@ -243,11 +243,15 @@ class CostExplorer:
     def tag_keys(self, start: date, end: date) -> list[str]:
         return self._paged_names("get_tags", "Tags", start, end)
 
+    def tag_values(self, key: str, start: date, end: date) -> list[str]:
+        """Values of one tag key; untagged usage is not listed (filter it with an empty value)."""
+        return [v for v in self._paged_names("get_tags", "Tags", start, end, TagKey=key) if v]
+
     def cost_category_names(self, start: date, end: date) -> list[str]:
         return self._paged_names("get_cost_categories", "CostCategoryNames", start, end)
 
-    def _paged_names(self, method: str, field_name: str, start: date, end: date) -> list[str]:
-        kwargs: dict[str, Any] = {"TimePeriod": _period(start, end)}
+    def _paged_names(self, method: str, field_name: str, start: date, end: date, **extra: Any) -> list[str]:
+        kwargs: dict[str, Any] = {"TimePeriod": _period(start, end), **extra}
         names: list[str] = []
         while True:
             resp = getattr(self._client, method)(**kwargs)
@@ -337,6 +341,7 @@ def _mock_lines() -> list[_Line]:
                 (f"{prefix}-{_MOCK_REGIONS[_MOCK_PEER[region]]}-AWS-Out-Bytes", "interregion", "AWS Data Transfer", 300),
                 (f"{_MOCK_REGIONS[_MOCK_PEER[region]]}-{prefix}-AWS-In-Bytes", "in", "AWS Data Transfer", 220),
                 (f"{prefix}-CloudFront-Out-Bytes", "in", "EC2 - Other", 120),
+                (f"{prefix}-CloudFront-In-Bytes", "in", "EC2 - Other", 70),
                 (f"{prefix}-DataTransfer-In-Bytes", "in", "EC2 - Other", 500),
             ]
             for ut, kind, service, base in kinds:
@@ -351,6 +356,11 @@ def _mock_lines() -> list[_Line]:
             _Line(f"{prefix}-DataTransfer-Out-Bytes", "NoRegion", "111111111111", "EC2 - Other", 1500, -0.015, len(lines), {"vpc": "", "team": ""}, "Private Rate Card Discount")
         )
     return lines
+
+
+def _tag_values(lines: list[Any], key: str) -> list[str]:
+    """GetTags with a TagKey: the key's non-empty values."""
+    return sorted({line.tags.get(key, "") for line in lines} - {""})
 
 
 def _mock_matches(line: Any, expr: dict[str, Any] | None) -> bool:
@@ -409,8 +419,9 @@ class MockCostExplorerClient:
         out = [{"Value": v, "Attributes": {"description": MOCK_ACCOUNTS[v]} if Dimension == "LINKED_ACCOUNT" else {}} for v in values]
         return {"DimensionValues": out, "ReturnSize": len(out), "TotalSize": len(out)}
 
-    def get_tags(self, TimePeriod: dict, **_: Any) -> dict:
-        return {"Tags": ["team", "vpc"], "ReturnSize": 2, "TotalSize": 2}
+    def get_tags(self, TimePeriod: dict, TagKey: str | None = None, **_: Any) -> dict:
+        tags = _tag_values(self.lines, TagKey) if TagKey else ["team", "vpc"]
+        return {"Tags": tags, "ReturnSize": len(tags), "TotalSize": len(tags)}
 
     def get_cost_categories(self, TimePeriod: dict, **_: Any) -> dict:
         return {"CostCategoryNames": ["Business Unit"], "ReturnSize": 1, "TotalSize": 1}
@@ -627,9 +638,9 @@ class CsvCostExplorerClient:
             out.append({"Value": v, "Attributes": attrs})
         return {"DimensionValues": out, "ReturnSize": len(out), "TotalSize": len(out)}
 
-    def get_tags(self, TimePeriod: dict, **_: Any) -> dict:
-        keys = self.data.tag_keys
-        return {"Tags": keys, "ReturnSize": len(keys), "TotalSize": len(keys)}
+    def get_tags(self, TimePeriod: dict, TagKey: str | None = None, **_: Any) -> dict:
+        tags = _tag_values(self.data.lines, TagKey) if TagKey else self.data.tag_keys
+        return {"Tags": tags, "ReturnSize": len(tags), "TotalSize": len(tags)}
 
     def get_cost_categories(self, TimePeriod: dict, **_: Any) -> dict:
         names = self.data.cost_categories
@@ -716,6 +727,11 @@ class Summary:
     estimated: bool = False
     mock: bool = False
     source: str = "aws"  # aws, mock or csv
+    excluded_usage_types: list[str] = field(default_factory=list)
+    internet_egress_gb: float = 0.0
+    internet_ingress_gb: float = 0.0
+    prev_internet_egress_gb: float | None = None
+    prev_internet_ingress_gb: float | None = None
 
 
 @dataclass(frozen=True)
@@ -737,6 +753,12 @@ class Meta:
     group_by_options: list[Option]
     mock: bool
     source: str  # aws, mock or csv
+    vpc_tag_key: str | None = None  # the tag that names a VPC, when the data has it
+    vpc_values: list[str] = field(default_factory=list)
+
+    @property
+    def vpc_dim(self) -> str | None:
+        return f"TAG:{self.vpc_tag_key}" if self.vpc_tag_key else None
 
 
 # =====================================================================================
@@ -746,12 +768,15 @@ class Meta:
 INTERNET_OUT = "Internet Out"
 INTER_REGION_OUT = "Inter-Region Out"
 OTHER_OUT = "Other Out"
+# Legacy Other In/Out names remain as zero-valued export columns. Do not route
+# unknown meters here: their direction relative to the internet is unproven.
 INTERNET_IN = "Internet In"
 INTER_REGION_IN = "Inter-Region In"
 OTHER_IN = "Other In"
 INTER_AZ = "Inter-AZ"
 NAT_GATEWAY = "NAT Gateway"
 TO_CLOUDFRONT = "To CloudFront"
+FROM_CLOUDFRONT = "From CloudFront"
 
 OUT = "Out"
 IN = "In"
@@ -771,20 +796,23 @@ DIRECTION = {
     INTER_AZ: TRANSIT,
     NAT_GATEWAY: TRANSIT,
     TO_CLOUDFRONT: TRANSIT,
+    FROM_CLOUDFRONT: TRANSIT,
 }
 TRANSFER_TYPES = list(DIRECTION)
 # Traffic that stays on AWS's network. Hidden unless asked for, so the default view is traffic to and from the internet.
 # NAT Gateway has its own switch (counted_gb).
-AWS_INTERNAL_TYPES = [INTER_AZ, INTER_REGION_OUT, INTER_REGION_IN, TO_CLOUDFRONT]
+AWS_INTERNAL_TYPES = [INTER_AZ, INTER_REGION_OUT, INTER_REGION_IN, TO_CLOUDFRONT, FROM_CLOUDFRONT]
 
 # Usage types are "<region prefix>-<kind>", the prefix is omitted for some us-east-1 usage.
 _P = r"(?:[A-Z0-9]+-)?"
 _RULES: list[tuple[re.Pattern[str], str]] = [
     (re.compile(rf"^{_P}DataTransfer-Regional-Bytes$"), INTER_AZ),
+    (re.compile(rf"^{_P}DataTransfer-(?:xAZ|AZ)-(?:In|Out)-Bytes$"), INTER_AZ),
     (re.compile(rf"^{_P}NatGateway-Bytes$"), NAT_GATEWAY),
-    (re.compile(r"^[A-Z0-9]+-[A-Z0-9]+-AWS-Out-A?Bytes$"), INTER_REGION_OUT),
-    (re.compile(r"^[A-Z0-9]+-[A-Z0-9]+-AWS-In-A?Bytes$"), INTER_REGION_IN),
+    (re.compile(r"^[A-Z0-9]+-(?:[A-Z0-9]+-)?AWS-Out-(?:Bytes|ABytes(?:-T[12])?)$"), INTER_REGION_OUT),
+    (re.compile(r"^[A-Z0-9]+-(?:[A-Z0-9]+-)?AWS-In-(?:Bytes|ABytes(?:-T[12])?)$"), INTER_REGION_IN),
     (re.compile(rf"^{_P}CloudFront-Out-Bytes$"), TO_CLOUDFRONT),
+    (re.compile(rf"^{_P}CloudFront-In-Bytes$"), FROM_CLOUDFRONT),
     # Also matches CloudFront edge egress (e.g. "US-DataTransfer-Out-Bytes"), which is internet egress too.
     (re.compile(rf"^{_P}DataTransfer-Out-Bytes$"), INTERNET_OUT),
     (re.compile(rf"^{_P}DataTransfer-In-Bytes$"), INTERNET_IN),
@@ -804,6 +832,7 @@ DIMENSIONS = {
 # Dimensions a CSV export may leave out; the others are derived from the usage type.
 OPTIONAL_DIMENSIONS = ("REGION", "LINKED_ACCOUNT", "SERVICE")
 UNTAGGED = "(untagged)"
+DEFAULT_VPC_TAG_KEY = "vpc"
 NO_VALUE = "(none)"
 
 REGION_NAMES = {
@@ -849,14 +878,15 @@ class DtoQueryError(ValueError):
 
 
 def classify(usage_type: str) -> str | None:
-    """Map a usage type to a transfer type, or None when it is not data transfer."""
+    """Classify explicitly supported meters; None means excluded, not necessarily non-transfer.
+
+    Unknown byte meters, CloudFront origin forwarding (OBytes), and internet
+    acceleration surcharges cannot establish unique internet volume by name.
+    Never infer the internet boundary merely from an In/Out substring.
+    """
     for pattern, kind in _RULES:
-        if pattern.match(usage_type):
+        if pattern.fullmatch(usage_type):
             return kind
-    if any(s in usage_type for s in ("Out-Bytes", "Out-OBytes", "Out-ABytes")):
-        return OTHER_OUT
-    if any(s in usage_type for s in ("In-Bytes", "In-OBytes", "In-ABytes")):
-        return OTHER_IN
     return None
 
 
@@ -924,6 +954,10 @@ def dim_label(dim: str) -> str:
     return dim
 
 
+def vpc_label(tag_key: str) -> str:
+    return f"VPC (tag: {tag_key})"
+
+
 def next_dimension(group_by: str) -> str:
     """Where drilling into a row of each breakdown leads next (same as the web UI)."""
     if group_by == "REGION":
@@ -938,27 +972,32 @@ def next_dimension(group_by: str) -> str:
 
 
 class DtoService:
-    def __init__(self, ce: CostExplorer, cache: Cache, source: str = "aws", dimensions: set[str] | None = None):
+    def __init__(
+        self, ce: CostExplorer, cache: Cache, source: str = "aws", dimensions: set[str] | None = None, vpc_tag_key: str = DEFAULT_VPC_TAG_KEY
+    ):
         self.ce = ce
         self.cache = cache
         self.source = source
         self.mock = source == "mock"
+        # Cost Explorer has no VPC dimension: a cost allocation tag names the VPC.
+        self.vpc_tag_key = vpc_tag_key
         # OPTIONAL_DIMENSIONS the data has (None: all of them).
         self.dimensions = dimensions
 
-    def dto_usage_types(self, start: date, end: date) -> dict[str, str]:
-        """All outbound-transfer usage types with data in the window, mapped to transfer type."""
+    def discovered_usage_types(self, start: date, end: date) -> dict[str, str | None]:
+        """Retain excluded candidates so incomplete classification is visible, without extra calls."""
 
-        def load() -> dict[str, str]:
-            found: dict[str, str] = {}
+        def load() -> dict[str, str | None]:
+            found: dict[str, str | None] = {}
             for s in _SEARCH_STRINGS:
                 for v in self.ce.dimension_values("USAGE_TYPE", start, end, search=s):
-                    kind = classify(v["Value"])
-                    if kind:
-                        found[v["Value"]] = kind
+                    found[v["Value"]] = classify(v["Value"])
             return found
 
         return self.cache.get_or_set(("usage_types", start, end), load)
+
+    def dto_usage_types(self, start: date, end: date) -> dict[str, str]:
+        return {u: k for u, k in self.discovered_usage_types(start, end).items() if k is not None}
 
     def _account_names(self) -> dict[str, str]:
         return {o.value: o.label for o in self.meta().accounts}
@@ -1002,9 +1041,9 @@ class DtoService:
         if q.is_empty:
             return result
 
-        usage_types = self._filtered_usage_types(q.start, q.end, filters, include_aws_internal)
-        if not usage_types:
-            return result
+        discovered = self.discovered_usage_types(q.start, q.end)
+        usage_types = self._filtered_usage_types(q.start, q.end, filters, include_aws_internal, discovered)
+        result.excluded_usage_types = sorted(u for u, k in discovered.items() if k is None)
 
         ce_group = [{"Type": "DIMENSION", "Key": "USAGE_TYPE"}]
         if group_by in ("REGION", "LINKED_ACCOUNT", "SERVICE"):
@@ -1014,7 +1053,12 @@ class DtoService:
         elif group_by.startswith("COST_CATEGORY:"):
             ce_group.append({"Type": "COST_CATEGORY", "Key": group_by[14:]})
 
-        results, attrs = self.ce.cost_and_usage(q.start, q.end, q.granularity, ["UsageQuantity"], self._filter_expr(usage_types, filters), ce_group)
+        if usage_types:
+            results, attrs = self.ce.cost_and_usage(
+                q.start, q.end, q.granularity, ["UsageQuantity"], self._filter_expr(usage_types, filters), ce_group
+            )
+        else:
+            results, attrs = [], {}
 
         rows: dict[str, Row] = {}
         series: dict[str, dict[str, float]] = {}
@@ -1052,6 +1096,8 @@ class DtoService:
                 result.total_gb += gb
 
         result.egress_gb, result.ingress_gb, result.transit_gb = _by_direction(result.by_type)
+        result.internet_egress_gb = result.by_type[INTERNET_OUT]
+        result.internet_ingress_gb = result.by_type[INTERNET_IN]
         for row in rows.values():
             row.pct = row.gb / result.total_gb * 100 if result.total_gb else 0.0
         result.rows = sorted(rows.values(), key=lambda x: x.gb, reverse=True)
@@ -1061,6 +1107,8 @@ class DtoService:
         prev = self._previous_by_type(resolved.previous, filters, include_nat_volume, include_aws_internal)
         result.prev_total_gb = sum(prev.values())
         result.prev_egress_gb, result.prev_ingress_gb, result.prev_transit_gb = _by_direction(prev)
+        result.prev_internet_egress_gb = prev.get(INTERNET_OUT, 0.0)
+        result.prev_internet_ingress_gb = prev.get(INTERNET_IN, 0.0)
         return result
 
     def _previous_by_type(self, w: Window, filters: dict[str, list[str]], include_nat_volume: bool, include_aws_internal: bool) -> dict[str, float]:
@@ -1079,8 +1127,12 @@ class DtoService:
                     out[kind] += counted_gb(kind, float(g["Metrics"]["UsageQuantity"]["Amount"]), include_nat_volume)
         return out
 
-    def _filtered_usage_types(self, start: date, end: date, filters: dict[str, list[str]], include_aws_internal: bool) -> dict[str, str]:
-        usage_types = self.dto_usage_types(start, end)
+    def _filtered_usage_types(
+        self, start: date, end: date, filters: dict[str, list[str]], include_aws_internal: bool,
+        discovered: dict[str, str | None] | None = None,
+    ) -> dict[str, str]:
+        discovered = self.discovered_usage_types(start, end) if discovered is None else discovered
+        usage_types = {u: k for u, k in discovered.items() if k is not None}
         if not include_aws_internal:
             usage_types = {u: k for u, k in usage_types.items() if k not in AWS_INTERNAL_TYPES}
         if types := filters.get("TRANSFER_TYPE"):
@@ -1143,13 +1195,20 @@ class DtoService:
                 cost_categories = self.ce.cost_category_names(start, end)
             except Exception:
                 cost_categories = []
+            vpc_tag_key = self.vpc_tag_key if self.vpc_tag_key in tag_keys else None
+            vpc_values: list[str] = []
+            if vpc_tag_key:
+                try:
+                    vpc_values = self.ce.tag_values(vpc_tag_key, start, end)  # one request, cached with the rest of meta
+                except Exception:
+                    vpc_values = []
 
             group_opts = [
                 Option(value=k, label=v)
                 for k, v in DIMENSIONS.items()
                 if self.dimensions is None or k not in OPTIONAL_DIMENSIONS or k in self.dimensions
             ]
-            group_opts += [Option(value=f"TAG:{k}", label=f"Tag: {k}") for k in tag_keys]
+            group_opts += [Option(value=f"TAG:{k}", label=vpc_label(k) if k == vpc_tag_key else f"Tag: {k}") for k in tag_keys]
             group_opts += [Option(value=f"COST_CATEGORY:{c}", label=f"Cost category: {c}") for c in cost_categories]
             return Meta(
                 accounts=sorted(accounts, key=lambda o: o.label.lower()),
@@ -1163,6 +1222,8 @@ class DtoService:
                 group_by_options=group_opts,
                 mock=self.mock,
                 source=self.source,
+                vpc_tag_key=vpc_tag_key,
+                vpc_values=vpc_values,
             )
 
         return self.cache.get_or_set(("meta", start, end), load)
@@ -1252,7 +1313,7 @@ def fallback_dim(dim: str, meta: Meta | None) -> str:
 
 
 class FilterScreen(ModalScreen[dict[str, list[str]] | None]):
-    """Multi-select account / region / direction / transfer type filters."""
+    """Multi-select account / region / direction / transfer type / VPC filters."""
 
     BINDINGS = [Binding("escape", "cancel", "Cancel")]
 
@@ -1263,6 +1324,8 @@ class FilterScreen(ModalScreen[dict[str, list[str]] | None]):
         self.include_aws_internal = include_aws_internal
         available = available_dims(meta) or set()
         self.dims = [d for d in FILTER_DIMS if d not in OPTIONAL_DIMENSIONS or d in available]
+        if meta.vpc_dim:
+            self.dims.append(meta.vpc_dim)
 
     def compose(self) -> ComposeResult:
         types = [t for t in self.meta.transfer_types if self.include_aws_internal or t not in self.meta.aws_internal_types]
@@ -1272,31 +1335,40 @@ class FilterScreen(ModalScreen[dict[str, list[str]] | None]):
             "DIRECTION": [(d, d) for d in DIRECTIONS],
             "TRANSFER_TYPE": [(t, t) for t in types],
         }
+        titles = dict(DIMENSIONS)
+        if vpc_dim := self.meta.vpc_dim:
+            options[vpc_dim] = [(v, v) for v in self.meta.vpc_values] + [(UNTAGGED, "")]
+            titles[vpc_dim] = "VPC"
         with Vertical(id="filter-dialog"):
             yield Label("[b]Filters[/]  [dim]space toggles · values are OR'd, dimensions AND'd[/]")
             with Horizontal(id="filter-lists"):
                 for dim in self.dims:
                     current = set(self.filters.get(dim, []))
                     with Vertical(classes="filter-col"):
-                        yield Label(DIMENSIONS[dim])
-                        yield SelectionList[str](*[Selection(p, v, v in current) for p, v in options[dim]], id=f"f-{dim}")
+                        yield Label(titles[dim])
+                        yield SelectionList[str](*[Selection(p, v, v in current) for p, v in options[dim]], id=self._list_id(dim))
             with Horizontal(id="filter-buttons"):
                 yield Button("Apply", variant="primary", id="apply")
                 yield Button("Clear these", id="clear")
                 yield Button("Cancel", id="cancel")
 
+    @staticmethod
+    def _list_id(dim: str) -> str:
+        """Widget ids can't contain ':' (TAG:<key>)."""
+        return "f-" + re.sub(r"[^A-Za-z0-9_-]", "_", dim)
+
     @on(Button.Pressed, "#apply")
     def _apply(self) -> None:
         out = {k: v for k, v in self.filters.items() if k not in self.dims}
         for dim in self.dims:
-            if selected := self.query_one(f"#f-{dim}", SelectionList).selected:
+            if selected := self.query_one(f"#{self._list_id(dim)}", SelectionList).selected:
                 out[dim] = list(selected)
         self.dismiss(out)
 
     @on(Button.Pressed, "#clear")
     def _clear(self) -> None:
         for dim in self.dims:
-            self.query_one(f"#f-{dim}", SelectionList).deselect_all()
+            self.query_one(f"#{self._list_id(dim)}", SelectionList).deselect_all()
 
     @on(Button.Pressed, "#cancel")
     def action_cancel(self) -> None:
@@ -1516,10 +1588,13 @@ class DtoApp(App):
         parts = []
         for dim, values in sorted(self.state.filters.items()):
             shown = [self._value_label(dim, v) for v in values]
-            parts.append(f"[b]{dim_label(dim)}[/] = {' | '.join(shown)}")
+            parts.append(f"[b]{self._dim_label(dim)}[/] = {' | '.join(shown)}")
         drill = f"  [dim](drill depth {len(self.drill_stack)}, backspace to go back)[/]" if self.drill_stack else ""
         text = ("Filters: " + "  ·  ".join(parts) + drill + "  [dim]x clears[/]") if parts else "[dim]No filters · f to add · Enter on a row drills down[/]"
         self.query_one("#filters-line", Static).update(text)
+
+    def _dim_label(self, dim: str) -> str:
+        return "VPC" if self.meta and dim == self.meta.vpc_dim else dim_label(dim)
 
     def _value_label(self, dim: str, value: str) -> str:
         if dim == "LINKED_ACCOUNT" and self.meta:
@@ -1543,16 +1618,15 @@ class DtoApp(App):
         if self.state.period == "custom":
             self.query_one("#window-label", Static).update(f"Custom: {win}")
 
-        # Same tiles as the web UI: egress and ingress, transit only when something can be in it.
-        internet_only = not s.include_aws_internal
+        # Internet boundary KPIs stay independent of internal/processing meter switches.
         prev_txt = f"[dim]vs {prev.start} → {prev.last_day}[/]" if prev else "[dim]no data in range[/]"
 
         def tile(title: str, gb: float, prev_gb: float | None) -> str:
             delta = fmt_delta(gb, prev_gb) if prev_gb is not None else prev_txt
             return f"[dim]{title}[/]\n[b]{fmt_gb(gb)}[/]\n{delta}"
 
-        self.query_one("#kpi-egress", Static).update(tile("Internet egress" if internet_only else "Egress", s.egress_gb, s.prev_egress_gb))
-        self.query_one("#kpi-ingress", Static).update(tile("Internet ingress" if internet_only else "Ingress", s.ingress_gb, s.prev_ingress_gb))
+        self.query_one("#kpi-egress", Static).update(tile("Internet egress", s.internet_egress_gb, s.prev_internet_egress_gb))
+        self.query_one("#kpi-ingress", Static).update(tile("Internet ingress", s.internet_ingress_gb, s.prev_internet_ingress_gb))
         transit = self.query_one("#kpi-transit", Static)
         transit.display = s.include_aws_internal or s.include_nat_volume
         transit.update(tile("Transit inside AWS", s.transit_gb, s.prev_transit_gb))
@@ -1560,17 +1634,16 @@ class DtoApp(App):
         top_txt = f"[b]{top.label}[/]\n{fmt_gb(top.gb)} · {top.pct:.1f}% of total" if top else "–"
         self.query_one("#kpi-top", Static).update(f"[dim]Top {dim_label(s.group_by).lower()}[/]\n{top_txt}")
 
-        by_dir = [_by_direction(p.values) for p in s.volume_series]
-        outs = [d[0] for d in by_dir]
-        ins = [d[1] for d in by_dir]
+        outs = [p.values.get(INTERNET_OUT, 0.0) for p in s.volume_series]
+        ins = [p.values.get(INTERNET_IN, 0.0) for p in s.volume_series]
         step = "daily" if s.window.granularity == "DAILY" else "monthly"
         rng = f"{s.volume_series[0].date} → {s.volume_series[-1].date}" if s.volume_series else "no data"
-        self.query_one("#spark-out-label", Static).update(f"Egress, {step} [dim]{rng}  peak {fmt_gb(max(outs, default=0))}[/]")
+        self.query_one("#spark-out-label", Static).update(f"Internet egress, {step} [dim]{rng}  peak {fmt_gb(max(outs, default=0))}[/]")
         self.query_one("#spark-out", Sparkline).data = outs or [0]
-        self.query_one("#spark-in-label", Static).update(f"Ingress, {step} [dim]peak {fmt_gb(max(ins, default=0))}[/]")
+        self.query_one("#spark-in-label", Static).update(f"Internet ingress, {step} [dim]peak {fmt_gb(max(ins, default=0))}[/]")
         self.query_one("#spark-in", Sparkline).data = ins or [0]
 
-        lines = [f"[b]By transfer type[/] · {fmt_gb(s.total_gb)}   [dim]volume share[/]"]
+        lines = [f"[b]By transfer type[/] · {fmt_gb(s.total_gb)}   [dim]metered usage share (not unique bytes)[/]"]
         for t, gb in s.by_type.items():
             if not gb:
                 continue
@@ -1579,7 +1652,14 @@ class DtoApp(App):
             lines.append(f"{name:<24} [$accent]{bar(frac, 16)}[/] {frac * 100:5.1f}%  {fmt_gb(gb):>11}")
         if len(lines) == 1:
             lines.append("[dim]No data transfer in this window.[/]")
+        lines.append("[dim]Billing-derived volume; complete internet coverage is not guaranteed.[/]")
+        if s.excluded_usage_types:
+            lines.append(f"[yellow]{len(s.excluded_usage_types)} discovered usage types excluded (unsupported or ambiguous); see classification limits in README.[/]")
         self.query_one("#types", Static).update("\n".join(lines))
+        self.query_one("#types", Static).tooltip = (
+            "Excluded discovered candidates (before filters; CSV: all files):\n" + "\n".join(s.excluded_usage_types)
+            if s.excluded_usage_types else None
+        )
 
         self._render_table()
 
@@ -1860,6 +1940,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--ce-region", default=os.environ.get("DTO_CE_REGION", "us-east-1"), help="Cost Explorer endpoint region (DTO_CE_REGION)")
     p.add_argument("--cache-ttl", type=int, default=int(os.environ.get("DTO_CACHE_TTL_SECONDS", "3600")), help="cache lifetime in seconds, 0 disables (DTO_CACHE_TTL_SECONDS)")
     p.add_argument("--tag-key", default=os.environ.get("DTO_DEFAULT_TAG_KEY"), help="tag key to group by initially, e.g. vpc (DTO_DEFAULT_TAG_KEY)")
+    p.add_argument(
+        "--vpc-tag-key",
+        default=os.environ.get("DTO_VPC_TAG_KEY") or DEFAULT_VPC_TAG_KEY,
+        help=f"cost allocation tag that names the VPC, offered as a VPC filter (DTO_VPC_TAG_KEY, default {DEFAULT_VPC_TAG_KEY})",
+    )
     p.add_argument("--period", choices=["week", "month", "custom"], default="month")
     p.add_argument("--start", type=date.fromisoformat, help="YYYY-MM-DD; a day in the week/month, or the custom range start")
     p.add_argument("--end", type=date.fromisoformat, help="YYYY-MM-DD; custom range end (inclusive)")
@@ -1889,7 +1974,9 @@ def main(argv: list[str] | None = None) -> None:
         print(f"dto_tui.py: CSV data: {e}", file=sys.stderr)
         sys.exit(2)
     source = "mock" if args.mock else "csv" if args.csv else "aws"
-    service = DtoService(ce, Cache(args.cache_ttl), source=source, dimensions=getattr(ce.client, "dimensions", None))
+    service = DtoService(
+        ce, Cache(args.cache_ttl), source=source, dimensions=getattr(ce.client, "dimensions", None), vpc_tag_key=args.vpc_tag_key
+    )
     state = ViewState(
         period=args.period,
         anchor=args.start or date.today(),

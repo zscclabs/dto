@@ -22,7 +22,7 @@ One row per day (or month), usage type and whatever dimensions you exported. The
 | `linked_account_name` | no | Account name shown instead of the ID |
 | `service` | no | Service name, e.g. `EC2 - Other` |
 | `record_type` | no | Defaults to `Usage`; rows with any other value are ignored |
-| `tag:<key>` | no | Cost allocation tag value, e.g. a `tag:vpc` column; empty means untagged |
+| `tag:<key>` | no | Cost allocation tag value, e.g. a `tag:vpc` column; empty means untagged. The `tag:vpc` column (or the one `--vpc-tag-key` names) also feeds the VPC filter |
 | `cost_category:<name>` | no | Cost category value, e.g. `cost_category:Business Unit` |
 
 ```csv
@@ -32,7 +32,7 @@ date,linked_account,linked_account_name,usage_type,region,usage_quantity
 2026-09-01,222222222222,staging,EU-DataTransfer-Out-Bytes,eu-west-1,95.0
 ```
 
-Usage types are classified exactly as with live data (see [How traffic is classified](../README.md#how-traffic-is-classified)); rows for usage types that aren't data transfer are ignored. Rows that repeat the same day and dimensions are added together.
+Usage types are classified exactly as with live data (see [How traffic is classified](../README.md#how-traffic-is-classified)); unsupported, internal-processing and ambiguous usage types are excluded from internet totals. See the linked classification limits; billing data does not guarantee complete internet coverage. Rows that repeat the same day and dimensions are added together.
 
 Breakdowns and filters follow the columns: without a `region` column the Region breakdown and filter are hidden, and so on. If the TUI starts on a breakdown the files don't have (Region by default), it switches to Transfer type. Transfer type, direction and usage type are always available because they come from `usage_type`.
 

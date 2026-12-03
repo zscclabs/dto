@@ -42,11 +42,11 @@ TODAY = date(2026, 10, 26)
         ("NatGateway-Bytes", NAT_GATEWAY),
         ("USE2-NatGateway-Bytes", NAT_GATEWAY),
         ("USE1-CloudFront-Out-Bytes", TO_CLOUDFRONT),
-        ("US-DataTransfer-Out-OBytes", OTHER_OUT),
+        ("US-DataTransfer-Out-OBytes", None),
         ("USE1-DataTransfer-In-Bytes", INTERNET_IN),
         ("DataTransfer-In-Bytes", INTERNET_IN),
         ("USE1-USW2-AWS-In-Bytes", INTER_REGION_IN),
-        ("US-DataTransfer-In-OBytes", OTHER_IN),
+        ("US-DataTransfer-In-OBytes", None),
         ("USE1-BoxUsage:t3.micro", None),
     ],
 )
