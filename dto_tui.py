@@ -243,11 +243,15 @@ class CostExplorer:
     def tag_keys(self, start: date, end: date) -> list[str]:
         return self._paged_names("get_tags", "Tags", start, end)
 
+    def tag_values(self, key: str, start: date, end: date) -> list[str]:
+        """Values of one tag key; untagged usage is not listed (filter it with an empty value)."""
+        return [v for v in self._paged_names("get_tags", "Tags", start, end, TagKey=key) if v]
+
     def cost_category_names(self, start: date, end: date) -> list[str]:
         return self._paged_names("get_cost_categories", "CostCategoryNames", start, end)
 
-    def _paged_names(self, method: str, field_name: str, start: date, end: date) -> list[str]:
-        kwargs: dict[str, Any] = {"TimePeriod": _period(start, end)}
+    def _paged_names(self, method: str, field_name: str, start: date, end: date, **extra: Any) -> list[str]:
+        kwargs: dict[str, Any] = {"TimePeriod": _period(start, end), **extra}
         names: list[str] = []
         while True:
             resp = getattr(self._client, method)(**kwargs)
@@ -354,6 +358,11 @@ def _mock_lines() -> list[_Line]:
     return lines
 
 
+def _tag_values(lines: list[Any], key: str) -> list[str]:
+    """GetTags with a TagKey: the key's non-empty values."""
+    return sorted({line.tags.get(key, "") for line in lines} - {""})
+
+
 def _mock_matches(line: Any, expr: dict[str, Any] | None) -> bool:
     if not expr:
         return True
@@ -410,8 +419,9 @@ class MockCostExplorerClient:
         out = [{"Value": v, "Attributes": {"description": MOCK_ACCOUNTS[v]} if Dimension == "LINKED_ACCOUNT" else {}} for v in values]
         return {"DimensionValues": out, "ReturnSize": len(out), "TotalSize": len(out)}
 
-    def get_tags(self, TimePeriod: dict, **_: Any) -> dict:
-        return {"Tags": ["team", "vpc"], "ReturnSize": 2, "TotalSize": 2}
+    def get_tags(self, TimePeriod: dict, TagKey: str | None = None, **_: Any) -> dict:
+        tags = _tag_values(self.lines, TagKey) if TagKey else ["team", "vpc"]
+        return {"Tags": tags, "ReturnSize": len(tags), "TotalSize": len(tags)}
 
     def get_cost_categories(self, TimePeriod: dict, **_: Any) -> dict:
         return {"CostCategoryNames": ["Business Unit"], "ReturnSize": 1, "TotalSize": 1}
@@ -628,9 +638,9 @@ class CsvCostExplorerClient:
             out.append({"Value": v, "Attributes": attrs})
         return {"DimensionValues": out, "ReturnSize": len(out), "TotalSize": len(out)}
 
-    def get_tags(self, TimePeriod: dict, **_: Any) -> dict:
-        keys = self.data.tag_keys
-        return {"Tags": keys, "ReturnSize": len(keys), "TotalSize": len(keys)}
+    def get_tags(self, TimePeriod: dict, TagKey: str | None = None, **_: Any) -> dict:
+        tags = _tag_values(self.data.lines, TagKey) if TagKey else self.data.tag_keys
+        return {"Tags": tags, "ReturnSize": len(tags), "TotalSize": len(tags)}
 
     def get_cost_categories(self, TimePeriod: dict, **_: Any) -> dict:
         names = self.data.cost_categories
@@ -743,6 +753,12 @@ class Meta:
     group_by_options: list[Option]
     mock: bool
     source: str  # aws, mock or csv
+    vpc_tag_key: str | None = None  # the tag that names a VPC, when the data has it
+    vpc_values: list[str] = field(default_factory=list)
+
+    @property
+    def vpc_dim(self) -> str | None:
+        return f"TAG:{self.vpc_tag_key}" if self.vpc_tag_key else None
 
 
 # =====================================================================================
@@ -816,6 +832,7 @@ DIMENSIONS = {
 # Dimensions a CSV export may leave out; the others are derived from the usage type.
 OPTIONAL_DIMENSIONS = ("REGION", "LINKED_ACCOUNT", "SERVICE")
 UNTAGGED = "(untagged)"
+DEFAULT_VPC_TAG_KEY = "vpc"
 NO_VALUE = "(none)"
 
 REGION_NAMES = {
@@ -937,6 +954,10 @@ def dim_label(dim: str) -> str:
     return dim
 
 
+def vpc_label(tag_key: str) -> str:
+    return f"VPC (tag: {tag_key})"
+
+
 def next_dimension(group_by: str) -> str:
     """Where drilling into a row of each breakdown leads next (same as the web UI)."""
     if group_by == "REGION":
@@ -951,11 +972,15 @@ def next_dimension(group_by: str) -> str:
 
 
 class DtoService:
-    def __init__(self, ce: CostExplorer, cache: Cache, source: str = "aws", dimensions: set[str] | None = None):
+    def __init__(
+        self, ce: CostExplorer, cache: Cache, source: str = "aws", dimensions: set[str] | None = None, vpc_tag_key: str = DEFAULT_VPC_TAG_KEY
+    ):
         self.ce = ce
         self.cache = cache
         self.source = source
         self.mock = source == "mock"
+        # Cost Explorer has no VPC dimension: a cost allocation tag names the VPC.
+        self.vpc_tag_key = vpc_tag_key
         # OPTIONAL_DIMENSIONS the data has (None: all of them).
         self.dimensions = dimensions
 
@@ -1170,13 +1195,20 @@ class DtoService:
                 cost_categories = self.ce.cost_category_names(start, end)
             except Exception:
                 cost_categories = []
+            vpc_tag_key = self.vpc_tag_key if self.vpc_tag_key in tag_keys else None
+            vpc_values: list[str] = []
+            if vpc_tag_key:
+                try:
+                    vpc_values = self.ce.tag_values(vpc_tag_key, start, end)  # one request, cached with the rest of meta
+                except Exception:
+                    vpc_values = []
 
             group_opts = [
                 Option(value=k, label=v)
                 for k, v in DIMENSIONS.items()
                 if self.dimensions is None or k not in OPTIONAL_DIMENSIONS or k in self.dimensions
             ]
-            group_opts += [Option(value=f"TAG:{k}", label=f"Tag: {k}") for k in tag_keys]
+            group_opts += [Option(value=f"TAG:{k}", label=vpc_label(k) if k == vpc_tag_key else f"Tag: {k}") for k in tag_keys]
             group_opts += [Option(value=f"COST_CATEGORY:{c}", label=f"Cost category: {c}") for c in cost_categories]
             return Meta(
                 accounts=sorted(accounts, key=lambda o: o.label.lower()),
@@ -1190,6 +1222,8 @@ class DtoService:
                 group_by_options=group_opts,
                 mock=self.mock,
                 source=self.source,
+                vpc_tag_key=vpc_tag_key,
+                vpc_values=vpc_values,
             )
 
         return self.cache.get_or_set(("meta", start, end), load)
@@ -1279,7 +1313,7 @@ def fallback_dim(dim: str, meta: Meta | None) -> str:
 
 
 class FilterScreen(ModalScreen[dict[str, list[str]] | None]):
-    """Multi-select account / region / direction / transfer type filters."""
+    """Multi-select account / region / direction / transfer type / VPC filters."""
 
     BINDINGS = [Binding("escape", "cancel", "Cancel")]
 
@@ -1290,6 +1324,8 @@ class FilterScreen(ModalScreen[dict[str, list[str]] | None]):
         self.include_aws_internal = include_aws_internal
         available = available_dims(meta) or set()
         self.dims = [d for d in FILTER_DIMS if d not in OPTIONAL_DIMENSIONS or d in available]
+        if meta.vpc_dim:
+            self.dims.append(meta.vpc_dim)
 
     def compose(self) -> ComposeResult:
         types = [t for t in self.meta.transfer_types if self.include_aws_internal or t not in self.meta.aws_internal_types]
@@ -1299,31 +1335,40 @@ class FilterScreen(ModalScreen[dict[str, list[str]] | None]):
             "DIRECTION": [(d, d) for d in DIRECTIONS],
             "TRANSFER_TYPE": [(t, t) for t in types],
         }
+        titles = dict(DIMENSIONS)
+        if vpc_dim := self.meta.vpc_dim:
+            options[vpc_dim] = [(v, v) for v in self.meta.vpc_values] + [(UNTAGGED, "")]
+            titles[vpc_dim] = "VPC"
         with Vertical(id="filter-dialog"):
             yield Label("[b]Filters[/]  [dim]space toggles · values are OR'd, dimensions AND'd[/]")
             with Horizontal(id="filter-lists"):
                 for dim in self.dims:
                     current = set(self.filters.get(dim, []))
                     with Vertical(classes="filter-col"):
-                        yield Label(DIMENSIONS[dim])
-                        yield SelectionList[str](*[Selection(p, v, v in current) for p, v in options[dim]], id=f"f-{dim}")
+                        yield Label(titles[dim])
+                        yield SelectionList[str](*[Selection(p, v, v in current) for p, v in options[dim]], id=self._list_id(dim))
             with Horizontal(id="filter-buttons"):
                 yield Button("Apply", variant="primary", id="apply")
                 yield Button("Clear these", id="clear")
                 yield Button("Cancel", id="cancel")
 
+    @staticmethod
+    def _list_id(dim: str) -> str:
+        """Widget ids can't contain ':' (TAG:<key>)."""
+        return "f-" + re.sub(r"[^A-Za-z0-9_-]", "_", dim)
+
     @on(Button.Pressed, "#apply")
     def _apply(self) -> None:
         out = {k: v for k, v in self.filters.items() if k not in self.dims}
         for dim in self.dims:
-            if selected := self.query_one(f"#f-{dim}", SelectionList).selected:
+            if selected := self.query_one(f"#{self._list_id(dim)}", SelectionList).selected:
                 out[dim] = list(selected)
         self.dismiss(out)
 
     @on(Button.Pressed, "#clear")
     def _clear(self) -> None:
         for dim in self.dims:
-            self.query_one(f"#f-{dim}", SelectionList).deselect_all()
+            self.query_one(f"#{self._list_id(dim)}", SelectionList).deselect_all()
 
     @on(Button.Pressed, "#cancel")
     def action_cancel(self) -> None:
@@ -1543,10 +1588,13 @@ class DtoApp(App):
         parts = []
         for dim, values in sorted(self.state.filters.items()):
             shown = [self._value_label(dim, v) for v in values]
-            parts.append(f"[b]{dim_label(dim)}[/] = {' | '.join(shown)}")
+            parts.append(f"[b]{self._dim_label(dim)}[/] = {' | '.join(shown)}")
         drill = f"  [dim](drill depth {len(self.drill_stack)}, backspace to go back)[/]" if self.drill_stack else ""
         text = ("Filters: " + "  ·  ".join(parts) + drill + "  [dim]x clears[/]") if parts else "[dim]No filters · f to add · Enter on a row drills down[/]"
         self.query_one("#filters-line", Static).update(text)
+
+    def _dim_label(self, dim: str) -> str:
+        return "VPC" if self.meta and dim == self.meta.vpc_dim else dim_label(dim)
 
     def _value_label(self, dim: str, value: str) -> str:
         if dim == "LINKED_ACCOUNT" and self.meta:
@@ -1892,6 +1940,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--ce-region", default=os.environ.get("DTO_CE_REGION", "us-east-1"), help="Cost Explorer endpoint region (DTO_CE_REGION)")
     p.add_argument("--cache-ttl", type=int, default=int(os.environ.get("DTO_CACHE_TTL_SECONDS", "3600")), help="cache lifetime in seconds, 0 disables (DTO_CACHE_TTL_SECONDS)")
     p.add_argument("--tag-key", default=os.environ.get("DTO_DEFAULT_TAG_KEY"), help="tag key to group by initially, e.g. vpc (DTO_DEFAULT_TAG_KEY)")
+    p.add_argument(
+        "--vpc-tag-key",
+        default=os.environ.get("DTO_VPC_TAG_KEY") or DEFAULT_VPC_TAG_KEY,
+        help=f"cost allocation tag that names the VPC, offered as a VPC filter (DTO_VPC_TAG_KEY, default {DEFAULT_VPC_TAG_KEY})",
+    )
     p.add_argument("--period", choices=["week", "month", "custom"], default="month")
     p.add_argument("--start", type=date.fromisoformat, help="YYYY-MM-DD; a day in the week/month, or the custom range start")
     p.add_argument("--end", type=date.fromisoformat, help="YYYY-MM-DD; custom range end (inclusive)")
@@ -1921,7 +1974,9 @@ def main(argv: list[str] | None = None) -> None:
         print(f"dto_tui.py: CSV data: {e}", file=sys.stderr)
         sys.exit(2)
     source = "mock" if args.mock else "csv" if args.csv else "aws"
-    service = DtoService(ce, Cache(args.cache_ttl), source=source, dimensions=getattr(ce.client, "dimensions", None))
+    service = DtoService(
+        ce, Cache(args.cache_ttl), source=source, dimensions=getattr(ce.client, "dimensions", None), vpc_tag_key=args.vpc_tag_key
+    )
     state = ViewState(
         period=args.period,
         anchor=args.start or date.today(),

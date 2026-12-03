@@ -6,6 +6,9 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- VPC filter: the filter dialog (`f`) has a **VPC** column listing the values of the cost allocation tag that names the VPC, plus **(untagged)**. The tag key is `vpc` by default; set it with `--vpc-tag-key` (`DTO_VPC_TAG_KEY`). The column appears only when the tag key exists, and its values cost one extra cached `GetTags` request. Works with CSV `tag:<key>` columns. The breakdown is labelled **VPC (tag: vpc)** and the active filter line shows **VPC**.
+
 ### Fixed
 - Internet totals no longer infer boundary traffic from arbitrary In/Out byte substrings. Exclude S3 internal/processing meters, CloudFront origin-forwarding and internet acceleration meters whose unique boundary volume cannot be established.
 - Classify single-prefix inter-region peering, accelerated inter-region tier variants, AZ transfer variants and regional traffic from CloudFront explicitly, keeping them out of default internet totals.

@@ -22,7 +22,7 @@ One row per day (or month), usage type and whatever dimensions you exported. The
 | `linked_account_name` | no | Account name shown instead of the ID |
 | `service` | no | Service name, e.g. `EC2 - Other` |
 | `record_type` | no | Defaults to `Usage`; rows with any other value are ignored |
-| `tag:<key>` | no | Cost allocation tag value, e.g. a `tag:vpc` column; empty means untagged |
+| `tag:<key>` | no | Cost allocation tag value, e.g. a `tag:vpc` column; empty means untagged. The `tag:vpc` column (or the one `--vpc-tag-key` names) also feeds the VPC filter |
 | `cost_category:<name>` | no | Cost category value, e.g. `cost_category:Business Unit` |
 
 ```csv

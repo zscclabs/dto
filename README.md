@@ -47,7 +47,7 @@ Filters for the same dimension are OR'd and different dimensions are AND'd. An e
 | Key | Action |
 |---|---|
 | `[` / `]` | Previous / next period |
-| `f` | Filters (account, region, direction, transfer type) |
+| `f` | Filters (account, region, direction, transfer type and, when the VPC tag exists, VPC) |
 | `Enter` | Drill into the selected row |
 | `Backspace` | Back out of the last drill-down |
 | `x` | Clear filters |
@@ -75,6 +75,7 @@ Each option can also come from an environment variable, which the flag overrides
 | `--csv PATH` | `DTO_CSV_PATH` | – | Read usage from a CSV file or folder instead of calling AWS ([format](docs/csv-data.md)); not with `--mock` |
 | `--cache-ttl` | `DTO_CACHE_TTL_SECONDS` | `3600` | Cache lifetime; `0` disables caching |
 | `--tag-key` | `DTO_DEFAULT_TAG_KEY` | – | Tag key to group by initially (e.g. `vpc`) |
+| `--vpc-tag-key` | `DTO_VPC_TAG_KEY` | `vpc` | Cost allocation tag that names the VPC; its values become the VPC filter |
 | `--ce-region` | `DTO_CE_REGION` | `us-east-1` | Cost Explorer endpoint region |
 
 `--include-aws-internal` and `--include-nat-volume` start with those switches on.
@@ -100,7 +101,12 @@ Each Cost Explorer request costs **$0.01**. One view makes about 12 requests on 
 Cost Explorer has **no VPC dimension**. To get a per-VPC breakdown:
 1. Tag resources that generate transfer charges (NAT gateways, load balancers, EC2 instances, etc.) with something like `vpc=<name>`. An existing `Name` tag works if your resources are named after their VPC.
 2. Activate that tag as a **cost allocation tag** in Billing → Cost allocation tags. In an Organization, only the management account can do this. Data appears from the activation date onward.
-3. Choose **Tag: vpc** as the breakdown, or start with `--tag-key vpc`.
+3. Choose **VPC (tag: vpc)** as the breakdown, or start with `--tag-key vpc`.
+4. To narrow every view to some VPCs, press `f` and pick them in the **VPC** column, or pass `--filter TAG:vpc=<value>`. **(untagged)** selects traffic billed to resources without the tag.
+
+If the tag has another name, such as `Name`, pass `--vpc-tag-key Name` (or set `DTO_VPC_TAG_KEY`). The VPC column appears only when that tag key exists in the data, and loading its values costs one extra Cost Explorer request, cached like the rest.
+
+A VPC filter covers only traffic billed to tagged resources. Some transfer has no VPC at all (CloudFront edge traffic, for example), and tags apply only from their activation date. Check **(untagged)** to see how much volume no VPC accounts for.
 
 ## How traffic is classified
 The TUI discovers candidate usage types with `GetDimensionValues` and sums supported `UsageQuantity` meters in GB. It requests no cost metrics and filters to `RECORD_TYPE = Usage`, retaining zero-cost usage. Classification uses explicit patterns: an `In` or `Out` substring alone does not establish an internet boundary.
