@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-03
+
 ### Added
 - VPC filter: the filter dialog (`f`) has a **VPC** column listing the values of the cost allocation tag that names the VPC, plus **(untagged)**. The tag key is `vpc` by default; set it with `--vpc-tag-key` (`DTO_VPC_TAG_KEY`). The column appears only when the tag key exists, and its values cost one extra cached `GetTags` request. Works with CSV `tag:<key>` columns. The breakdown is labelled **VPC (tag: vpc)** and the active filter line shows **VPC**.
 
